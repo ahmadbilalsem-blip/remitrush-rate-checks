@@ -18,7 +18,7 @@ async function request(token,path,method='GET',body) {
   const response=await fetch('https://api.github.com'+path,{
     method,redirect:'error',signal:AbortSignal.timeout(15000),
     headers:{'User-Agent':'RemitRush-Rate-Standby','Accept':'application/vnd.github+json',
-      'Content-Type':'application/json',Authorization:'Bearer '+token},
+      'Content-Type':'application/json',...(token ? {Authorization:'Bearer '+token} : {})},
     body:body && JSON.stringify(body)
   });
   if (!response.ok) throw new Error('GitHub returned '+response.status);
@@ -46,6 +46,9 @@ export async function check(call,now,repair=false) {
   return {inactive:count,late,repair};
 }
 export async function tick(env,now=Date.now(),send=request) {
+  if(!env.WATCH_CLIENT_ID && !env.WATCH_PRIVATE_KEY && env.RECOVERY_ENABLED!=='true') {
+    return check(path=>send(null,path),now,false);
+  }
   if(!env.WATCH_CLIENT_ID || !env.WATCH_PRIVATE_KEY) throw new Error('Missing standby app');
   const auth=jwt(env,now);
   const installation=await send(auth,root+'/installation');
@@ -65,5 +68,7 @@ export default {
   async scheduled(event,env) {
     const status=await tick(env);
     console.log(JSON.stringify(status));
+    if (!status.paused && !status.repair && (status.inactive || status.late))
+      throw new Error('Check public rate schedules. Standby is in observation mode.');
   }
 };

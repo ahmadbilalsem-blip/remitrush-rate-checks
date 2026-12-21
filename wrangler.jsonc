@@ -5,6 +5,6 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
-  "triggers": { "crons": ["9,39 * * * *"] },
+  "triggers": { "crons": ["19,49 * * * *"] },
   "vars": { "RECOVERY_ENABLED": "false" }
 }

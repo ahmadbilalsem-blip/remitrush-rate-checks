@@ -58,3 +58,13 @@ test('standby revokes temporary access',async()=>{
   });
   assert.deepEqual(changes,['DELETE']);
 });
+test('public observation cannot write or run recovery without credentials',async()=>{
+  const result=await tick({},now,async (token,path,method)=>{
+    assert.equal(token,null);
+    assert.equal(method,undefined);
+    return fake(path);
+  });
+  assert.equal(result.inactive,1);
+  assert.equal(result.repair,false);
+  await assert.rejects(tick({RECOVERY_ENABLED:'true'},now),/Missing standby/);
+});
