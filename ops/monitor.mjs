@@ -69,6 +69,7 @@ export function inspect({request=api, live=readLive, now=Date.now(), expiry}={})
   if (mismatch) problems.push('The live snapshot does not match the most recent verified publication.');
   if (latest) {
     const annotations = request('check-runs/'+job(latest).id+'/annotations');
+    if (annotations.some(a=>a.message.startsWith('History incomplete'))) problems.push('Check private pricing history.');
     if (annotations.some(a=>a.message.startsWith('Route gap after refresh:'))) problems.push('Live route coverage dropped.');
     if (annotations.some(a=>/token expires|App authentication failed|Incomplete GitHub App setup/i.test(a.message)))
       problems.push('Collector credential maintenance required.');

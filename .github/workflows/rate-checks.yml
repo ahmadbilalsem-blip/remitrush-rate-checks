@@ -80,7 +80,7 @@ jobs:
           APP_ACCESS: ${{ steps.reader.outputs.token }}
           BACKUP: ${{ secrets.COLLECTOR_READ_TOKEN }}
           APP_EXPECTED: ${{ steps.auth.outputs.ready }}
-          REV: 5d8db43d22fb0ca1a5835e1ca1360200c305411b
+          REV: 55957c4df61da78a65fdcd2c0da5737b34108c21
         run: |
           umask 077
           SOURCE="${GITHUB_REPOSITORY%-rate-checks}"
@@ -219,11 +219,12 @@ jobs:
               sys.exit("::error::Could not verify snapshot structure.")
           PY
       - name: Publish eligible rates and verify the production snapshot
+        id: publication
         if: >-
           success() && steps.config.outputs.ready == 'true' &&
           (inputs.credentials_only || ((env.MODE == 'daily' || env.MODE == 'hourly') &&
           (github.event_name == 'schedule' || inputs.publish)))
-        timeout-minutes: 12
+        timeout-minutes: 18
         env:
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -275,6 +276,9 @@ jobs:
               if manifest["previousSnapshotId"] != json.loads(active)["snapshotId"]:
                   sys.exit("::error::The active snapshot changed. Retry with a fresh baseline.")
               covered = sum(n > 0 for n in manifest["providerCoverage"].values())
+              expanding = len(manifest["files"]) > len(json.loads(active)["files"])
+              if expanding and covered != len(routes):
+                  sys.exit("::error::Expansion needs full coverage. Retained the current snapshot.")
               if not manifest["wiseEstimateCount"] or (daily and covered != len(routes)):
                   sys.exit("::error::Public coverage check failed. Retained the current snapshot.")
               stage = "publishing and verifying the live snapshot"
@@ -284,4 +288,26 @@ jobs:
               print(f"Verified live snapshot {run} with {covered} of {len(routes)} routes.")
           except Exception as error:
               sys.exit(f"::error::Failed while {stage} ({type(error).__name__}). Check the active snapshot before retrying.")
+          PY
+
+      - name: Verify private compressed history after live verification
+        if: success() && steps.publication.outcome == 'success' && !inputs.credentials_only
+        timeout-minutes: 9
+        continue-on-error: true
+        env:
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          cd "$RUNNER_TEMP/source"
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          from collector.publisher import R2
+          from collector.rate_history import archive_recent
+          try:
+              archive_recent(R2.configured(), Path(os.environ["RUNNER_TEMP"]) / 'data')
+          except Exception as error:
+              sys.exit(f"::warning::History incomplete ({type(error).__name__}). Check storage. Live prices are unaffected.")
           PY
