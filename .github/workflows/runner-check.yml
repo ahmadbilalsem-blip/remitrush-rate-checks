@@ -1,0 +1,41 @@
+name: Public runner check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/runner-check.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    if: github.repository_id == '1505446220' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check one public Wise comparison without credentials
+        run: |
+          python3 - <<'PY'
+          import json
+          import math
+          import sys
+          import urllib.request
+          from urllib.error import HTTPError
+          url = ('https://api.wise.com/v4/comparisons/?sourceCurrency=USD&targetCurrency=PKR'
+                 '&sendAmount=1000&sourceCountry=US&targetCountry=PK')
+          class NoRedirects(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          try:
+              client = urllib.request.build_opener(NoRedirects())
+              with client.open(urllib.request.Request(url, headers={"Accept":"application/json"}), timeout=30) as response:
+                  data = json.load(response)
+              if (data["sourceCurrency"], data["targetCurrency"], data["amountType"]) != ("USD", "PKR", "SEND"):
+                  sys.exit("Unexpected comparison response.")
+              rates = [float(q["rate"]) for p in data["providers"] for q in p["quotes"] if q.get("rate")]
+              if not any(math.isfinite(rate) and rate > 0 for rate in rates):
+                  sys.exit("Comparison returned no positive rate.")
+              print("One public comparison returned a positive rate. Full coverage is checked separately.")
+          except HTTPError as error:
+              sys.exit(f"Comparison API returned HTTP {error.code}. Stopped.")
+          except Exception:
+              sys.exit("Could not verify the public comparison.")
+          PY
