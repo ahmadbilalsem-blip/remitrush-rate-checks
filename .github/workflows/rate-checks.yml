@@ -10,6 +10,10 @@ on:
         description: Collection scope
         options: [sample, hourly, daily]
         default: sample
+      publish:
+        type: boolean
+        description: Publish a verified daily or hourly snapshot to the live calculator
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -56,7 +60,8 @@ jobs:
               exit 1
             }
           tar xzf "$RUNNER_TEMP/input.tgz" -C "$RUNNER_TEMP/source" --strip-components=1 \
-            --wildcards --no-wildcards-match-slash '*/collector' '*/config' '*/requirements.txt' 2>/dev/null
+            --wildcards --no-wildcards-match-slash '*/collector' '*/config' '*/requirements.txt' \
+            '*/docs/pricing-snapshot.schema.json' 2>/dev/null
           test -f "$RUNNER_TEMP/source/collector/__main__.py"
       - name: Prepare isolated dependencies
         run: |
@@ -65,6 +70,19 @@ jobs:
           python -m pip check >/dev/null 2>&1
           if [[ "$MODE" != hourly ]]; then
             python -m playwright install --with-deps --only-shell chromium >/dev/null 2>&1
+          fi
+      - name: Check live publishing configuration
+        if: >-
+          env.MODE != 'sample' &&
+          (github.event_name == 'schedule' || inputs.publish)
+        env:
+          CONFIGURED: ${{ secrets.R2_ENDPOINT_URL != '' && secrets.R2_BUCKET != '' && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        id: config
+        run: |
+          echo "ready=$CONFIGURED" >> "$GITHUB_OUTPUT"
+          if [[ "$CONFIGURED" != true ]]; then
+            echo "::warning::R2 configuration is incomplete. Production will not be updated."
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
           fi
       - name: Check scheduled direct quotes
         if: env.MODE != 'hourly'
@@ -87,7 +105,7 @@ jobs:
           if [[ "$MODE" == sample ]]; then args=(--corridor US-PK); fi
           python -m collector --data "$RUNNER_TEMP/data" --run-id "comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             wise-comparison "${args[@]}" > "$RUNNER_TEMP/comparison.json" 2>/dev/null
-      - name: Verify the merged snapshot without publishing
+      - name: Validate the private merge locally
         env:
           DIRECT: ${{ steps.direct.outcome }}
           COMPARISON: ${{ steps.comparison.outcome }}
@@ -131,7 +149,7 @@ jobs:
                       sys.exit(f"::error::{name} returned no usable results.")
                   print(f"{name} returned results for {covered} of {len(events)} checks.")
                   if any(event["status"] != "validated" for event in events):
-                      print(f"::warning::{name} has incomplete or unavailable results.")
+                      print(f"::warning::Some results from {name} are incomplete or unavailable.")
               coverage("Comparison", comparison)
               if mode != "hourly":
                   if os.environ["DIRECT"] != "success":
@@ -147,4 +165,65 @@ jobs:
                   sys.exit(f"::error::{len(configured-routes)} configured routes have no valid rate.")
           except Exception:
               sys.exit("::error::Could not verify snapshot structure.")
+          PY
+      - name: Publish eligible rates and verify the production snapshot
+        if: >-
+          success() && steps.config.outputs.ready == 'true' &&
+          (env.MODE == 'daily' || env.MODE == 'hourly') &&
+          (github.event_name == 'schedule' || inputs.publish)
+        timeout-minutes: 12
+        env:
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          cd "$RUNNER_TEMP/source"
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import json, os, re, sys
+          from pathlib import Path
+          from collector.engine import Catalog
+          from collector.publisher import ACTIVE, R2, verify_hosted
+          from collector.storage import Journal, build_snapshot
+          from collector.wise_comparison import public_estimates
+
+          stage = "checking the R2 endpoint"
+          try:
+              endpoint = os.environ["R2_ENDPOINT_URL"].rstrip("/")
+              if not re.fullmatch(r"https://[0-9a-f]{32}(?:\.(?:eu|fedramp))?\.r2\.cloudflarestorage\.com", endpoint):
+                  sys.exit("::error::Expected a Cloudflare R2 S3 endpoint without a bucket path.")
+              os.environ["R2_ENDPOINT_URL"] = endpoint
+              root = Path(os.environ["RUNNER_TEMP"]) / "data"
+              catalog = Catalog()
+              routes = catalog.routes()
+              daily = os.environ["MODE"] == "daily"
+              prefix = "direct" if daily else "wise"
+              run = f"{prefix}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+              stage = "selecting eligible observations"
+              journal = Journal(root, run)
+              estimates = public_estimates(root, catalog, datetime.now(timezone.utc))
+              if not estimates or (daily and not any(r["publication_eligible"] for r in journal.observations())):
+                  sys.exit("::error::No fresh eligible input for a required source. Retained the current snapshot.")
+
+              stage = "verifying storage against the live calculator"
+              storage = R2.configured()
+              active, _ = storage.get(ACTIVE)
+              if not active or not json.loads(active).get("snapshotId"):
+                  sys.exit("::error::Expected an existing live rate manifest. No writes were made.")
+              verify = verify_hosted("https://remitrush.com", routes[0])
+              verify(json.loads(active)["snapshotId"])
+              stage = "restoring unexpired rates and building the public snapshot"
+              storage.restore_active(root, routes)
+              manifest = build_snapshot(journal, catalog, wise_estimates=estimates)
+              if manifest["previousSnapshotId"] != json.loads(active)["snapshotId"]:
+                  sys.exit("::error::The active snapshot changed. Retry with a fresh baseline.")
+              covered = sum(n > 0 for n in manifest["providerCoverage"].values())
+              if not manifest["wiseEstimateCount"] or (daily and covered != len(routes)):
+                  sys.exit("::error::Public coverage check failed. Retained the current snapshot.")
+              stage = "publishing and verifying the live snapshot"
+              storage.publish(root, manifest, verify=verify)
+              print(f"Verified live snapshot {run} with {covered} of {len(routes)} routes.")
+          except Exception as error:
+              sys.exit(f"::error::Failed while {stage} ({type(error).__name__}). Check the active snapshot before retrying.")
           PY
