@@ -45,3 +45,5 @@ Run `node --test tests/*.mjs` for simulated failure and recovery tests. Use `nod
 ## Rate history
 
 After live verification a separate step saves a private compressed copy of eligible published observations. It checks the active snapshot and catches up missing history from the two retained predecessors. An archive failure does not undo a successful live publication. Check the history step and monitor annotations for warnings. A repeated observation timestamp can indicate a carried quote. Use the original observation time and ID for trend analysis. Private journals, keys and unapproved prices never belong in this repository.
+
+To check or backfill the retained snapshots, manually run **Validate rate snapshots** with the **history** scope. Leave both publish and credentials-only unchecked. History skips provider collection and the live switch. It verifies the current live ID before copying any missing approved snapshots to the private archive. It cannot recover already deleted snapshots.

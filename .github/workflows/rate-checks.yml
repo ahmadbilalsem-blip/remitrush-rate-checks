@@ -1,7 +1,7 @@
 name: Validate rate snapshots
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.scope || github.event.schedule == '0 11 * * *' && 'daily' || 'hourly' }}
-  ${{ (github.event_name == 'schedule' || (inputs.publish && !inputs.credentials_only && inputs.scope != 'sample')) && 'live' || 'test' }}
+  ${{ (github.event_name == 'schedule' || (inputs.publish && !inputs.credentials_only && (inputs.scope == 'hourly' || inputs.scope == 'daily'))) && 'live' || 'test' }}
   ${{ inputs.recovery && 'recovery' || 'normal' }}
 on:
   schedule:
@@ -11,8 +11,8 @@ on:
     inputs:
       scope:
         type: choice
-        description: Collection scope
-        options: [sample, hourly, daily]
+        description: Collection scope (history only archives retained snapshots)
+        options: [sample, hourly, daily, history]
         default: sample
       publish:
         type: boolean
@@ -29,7 +29,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ inputs.credentials_only && 'rate-credentials' || 'rate-snapshots' }}
+  group: ${{ (inputs.credentials_only || inputs.scope == 'history') && 'rate-credentials' || 'rate-snapshots' }}
   cancel-in-progress: false
 
 jobs:
@@ -46,7 +46,7 @@ jobs:
       run:
         shell: bash
     env:
-      CHECK_ONLY: ${{ inputs.credentials_only || false }}
+      CHECK_ONLY: ${{ inputs.credentials_only || inputs.scope == 'history' }}
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || github.event.schedule == '0 11 * * *' && 'daily' || 'hourly' }}
       AWS_EC2_METADATA_DISABLED: 'true'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
@@ -123,7 +123,7 @@ jobs:
           fi
       - name: Check live publishing configuration
         if: >-
-          inputs.credentials_only || (env.MODE != 'sample' &&
+          inputs.credentials_only || inputs.scope == 'history' || (env.MODE != 'sample' &&
           (github.event_name == 'schedule' || inputs.publish))
         env:
           CONFIGURED: ${{ secrets.R2_ENDPOINT_URL != '' && secrets.R2_BUCKET != '' && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
@@ -135,7 +135,7 @@ jobs:
             exit 1
           fi
       - name: Check scheduled direct quotes
-        if: "!inputs.credentials_only && env.MODE != 'hourly'"
+        if: "!inputs.credentials_only && inputs.scope != 'history' && env.MODE != 'hourly'"
         id: direct
         continue-on-error: true
         run: |
@@ -145,7 +145,7 @@ jobs:
           python -m collector --data "$RUNNER_TEMP/data" --run-id "direct-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             collect --scheduled "${args[@]}" > "$RUNNER_TEMP/direct.json" 2>/dev/null
       - name: Check comparison estimates
-        if: ${{ !inputs.credentials_only }}
+        if: ${{ !inputs.credentials_only && inputs.scope != 'history' }}
         id: comparison
         continue-on-error: true
         env:
@@ -157,7 +157,7 @@ jobs:
           python -m collector --data "$RUNNER_TEMP/data" --run-id "comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             wise-comparison "${args[@]}" > "$RUNNER_TEMP/comparison.json" 2>/dev/null
       - name: Validate the private merge locally
-        if: ${{ !inputs.credentials_only }}
+        if: ${{ !inputs.credentials_only && inputs.scope != 'history' }}
         env:
           DIRECT: ${{ steps.direct.outcome }}
           COMPARISON: ${{ steps.comparison.outcome }}
@@ -222,7 +222,7 @@ jobs:
         id: publication
         if: >-
           success() && steps.config.outputs.ready == 'true' &&
-          (inputs.credentials_only || ((env.MODE == 'daily' || env.MODE == 'hourly') &&
+          (inputs.credentials_only || inputs.scope == 'history' || ((env.MODE == 'daily' || env.MODE == 'hourly') &&
           (github.event_name == 'schedule' || inputs.publish)))
         timeout-minutes: 18
         env:
@@ -293,7 +293,7 @@ jobs:
       - name: Verify private compressed history after live verification
         if: success() && steps.publication.outcome == 'success' && !inputs.credentials_only
         timeout-minutes: 9
-        continue-on-error: true
+        continue-on-error: ${{ inputs.scope != 'history' }}
         env:
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
