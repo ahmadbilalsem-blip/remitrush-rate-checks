@@ -1,0 +1,150 @@
+name: Validate rate snapshots
+on:
+  schedule:
+    - cron: '35 * * * *'
+    - cron: '0 11 * * *'
+  workflow_dispatch:
+    inputs:
+      scope:
+        type: choice
+        description: Collection scope
+        options: [sample, hourly, daily]
+        default: sample
+permissions:
+  contents: read
+concurrency:
+  group: rate-snapshots
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      github.repository_id == '1505446220' &&
+      github.repository == 'ahmadbilalsem-blip/remitrush-rate-checks' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || github.event.schedule == '0 11 * * *' && 'daily' || 'hourly' }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Load the reviewed input adapter
+        env:
+          ACCESS: ${{ secrets.COLLECTOR_READ_TOKEN }}
+          REV: 5d8db43d22fb0ca1a5835e1ca1360200c305411b
+        run: |
+          umask 077
+          SOURCE="${GITHUB_REPOSITORY%-rate-checks}"
+          [[ -n "$ACCESS" ]] || {
+            echo '::error::Set COLLECTOR_READ_TOKEN in Actions secrets for this repository.'
+            exit 1
+          }
+          mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/data"
+          curl --fail --silent --location --proto '=https' --proto-redir '=https' \
+            --max-time 90 -H "Authorization: Bearer $ACCESS" \
+            "https://api.github.com/repos/$SOURCE/tarball/$REV" -o "$RUNNER_TEMP/input.tgz" || {
+              echo '::error::Could not read the pinned revision.'
+              exit 1
+            }
+          tar xzf "$RUNNER_TEMP/input.tgz" -C "$RUNNER_TEMP/source" --strip-components=1 \
+            --wildcards --no-wildcards-match-slash '*/collector' '*/config' '*/requirements.txt' 2>/dev/null
+          test -f "$RUNNER_TEMP/source/collector/__main__.py"
+      - name: Prepare isolated dependencies
+        run: |
+          cd "$RUNNER_TEMP/source"
+          python -m pip install --no-cache-dir -r requirements.txt >/dev/null 2>&1
+          python -m pip check >/dev/null 2>&1
+          if [[ "$MODE" != hourly ]]; then
+            python -m playwright install --with-deps --only-shell chromium >/dev/null 2>&1
+          fi
+      - name: Check scheduled direct quotes
+        if: env.MODE != 'hourly'
+        id: direct
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP/source"
+          args=()
+          if [[ "$MODE" == sample ]]; then args=(--corridor US-PK); fi
+          python -m collector --data "$RUNNER_TEMP/data" --run-id "direct-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            collect --scheduled "${args[@]}" > "$RUNNER_TEMP/direct.json" 2>/dev/null
+      - name: Check comparison estimates
+        id: comparison
+        continue-on-error: true
+        env:
+          REMITNAV_WISE_API_TOKEN: ${{ secrets.REMITNAV_WISE_API_TOKEN }}
+        run: |
+          cd "$RUNNER_TEMP/source"
+          args=()
+          if [[ "$MODE" == sample ]]; then args=(--corridor US-PK); fi
+          python -m collector --data "$RUNNER_TEMP/data" --run-id "comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            wise-comparison "${args[@]}" > "$RUNNER_TEMP/comparison.json" 2>/dev/null
+      - name: Verify the merged snapshot without publishing
+        env:
+          DIRECT: ${{ steps.direct.outcome }}
+          COMPARISON: ${{ steps.comparison.outcome }}
+        run: |
+          cd "$RUNNER_TEMP/source"
+          python -m collector --data "$RUNNER_TEMP/data" private-prices >/dev/null 2>&1
+          python - <<'PY'
+          import json, os, sys
+          from decimal import Decimal
+          from pathlib import Path
+          from datetime import datetime
+          root = Path(os.environ["RUNNER_TEMP"])
+          mode = os.environ["MODE"]
+          try:
+              snapshot = json.loads((root/"data/private-prices/latest.json").read_text())
+              rows = snapshot["rows"]
+              if not rows or len(rows) != snapshot["rowCount"]:
+                  sys.exit("::error::No usable snapshot or invalid row count.")
+              generated = datetime.fromisoformat(snapshot["generatedAt"])
+              routes = {r["route"] for r in rows}
+              if len(routes) != snapshot["routeCount"] or (mode == "sample" and routes != {"US-PK"}):
+                  sys.exit("::error::Unexpected route coverage.")
+              for row in rows:
+                  rate = Decimal(row["rate"])
+                  if not rate.is_finite() or rate <= 0 or (row["expiresAt"] and datetime.fromisoformat(row["expiresAt"]) <= generated):
+                      sys.exit("::error::Invalid or expired rate.")
+              print(f"Validated {len(rows)} rows across {len(routes)} routes.")
+              catalog = json.loads(Path("config/catalog.json").read_text())
+              configured = {r["send"] + "-" + r["receive"] for r in catalog["corridors"]}
+              if routes - configured:
+                  sys.exit("::error::Unexpected route in the snapshot.")
+              if os.environ["COMPARISON"] != "success":
+                  sys.exit("::error::Comparison source failed or refused collection.")
+              comparison = json.loads((root/"comparison.json").read_text())
+              if comparison["stopped"] or not comparison["journalObservations"]:
+                  sys.exit("::error::No usable comparison observations.")
+              def coverage(name, report):
+                  events = report["events"]
+                  covered = sum(bool(event["complete"]) for event in events)
+                  if not covered:
+                      sys.exit(f"::error::{name} returned no usable results.")
+                  print(f"{name} returned results for {covered} of {len(events)} checks.")
+                  if any(event["status"] != "validated" for event in events):
+                      print(f"::warning::{name} has incomplete or unavailable results.")
+              coverage("Comparison", comparison)
+              if mode != "hourly":
+                  if os.environ["DIRECT"] != "success":
+                      sys.exit("::error::Direct collection failed.")
+                  coverage("Direct providers", json.loads((root/"direct.json").read_text()))
+                  providers = json.loads(Path("config/providers.json").read_text())
+                  expected = {p["id"] for p in providers if p.get("enabledForDaily") and
+                              (mode != "sample" or "US-PK" in p.get("dailyCorridors", p.get("supportedCorridors", [])))}
+                  received = {r["providerId"] for r in rows if r["source"] == "Provider quote"}
+                  if not expected or expected - received:
+                      sys.exit(f"::error::{len(expected-received)} scheduled provider(s) missing from direct quotes.")
+              if mode == "daily" and configured - routes:
+                  sys.exit(f"::error::{len(configured-routes)} configured routes have no valid rate.")
+          except Exception:
+              sys.exit("::error::Could not verify snapshot structure.")
+          PY
