@@ -5,6 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
-  "triggers": { "crons": ["19,49 * * * *"] },
-  "vars": { "RECOVERY_ENABLED": "false" }
+  "triggers": { "crons": ["1,31 * * * *"] },
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "vars": { "RECOVERY_ENABLED": "true" }
 }

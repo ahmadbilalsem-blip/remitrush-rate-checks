@@ -16,7 +16,7 @@ function jwt(env, now) {
 }
 async function request(token,path,method='GET',body) {
   const response=await fetch('https://api.github.com'+path,{
-    method,redirect:'error',signal:AbortSignal.timeout(15000),
+    method,redirect:'manual',signal:AbortSignal.timeout(15000),
     headers:{'User-Agent':'RemitRush-Rate-Standby','Accept':'application/vnd.github+json',
       'Content-Type':'application/json',...(token ? {Authorization:'Bearer '+token} : {})},
     body:body && JSON.stringify(body)

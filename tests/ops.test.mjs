@@ -68,3 +68,39 @@ test('public observation cannot write or run recovery without credentials',async
   assert.equal(result.repair,false);
   await assert.rejects(tick({RECOVERY_ENABLED:'true'},now),/Missing standby/);
 });
+test('recovery dispatches only the public monitor after a missed check',async()=>{
+  const writes=[];
+  let last={created_at:ago(2),status:'completed',conclusion:'success'};
+  const call=async (path,method,body)=>{
+    if(method)return writes.push([path,method,body]);
+    if(path.includes('/runs?'))return {workflow_runs:[last]};
+    if(path.endsWith('.yml'))return {state:'active'};
+    return fake(path);
+  };
+  await check(call,now,true);
+  assert.deepEqual(writes,[['/repos/ahmadbilalsem-blip/remitrush-rate-checks/actions/workflows/watch.yml/dispatches','POST',{ref:'main',inputs:{recover:true}}]]);
+  writes.length=0;
+  for (const update of [{status:'in_progress'},{conclusion:'skipped'},{created_at:ago(1)}]){
+    last={created_at:ago(2),status:'completed',conclusion:'success',...update};
+    await check(call,now,true);
+  }
+  assert.deepEqual(writes,[]);
+});
+test('standby refuses private or unexpected repositories before writing',async()=>{
+  for(const change of [{private:true},{id:1},{default_branch:'testing'}]){
+    await assert.rejects(check(async (path,method)=>{
+      assert.equal(method,undefined);
+      return {...await fake(path),...change};
+    },now,true),/Unexpected repository/);
+  }
+});
+test('standby rejects redirects without forwarding credentials',async t=>{
+  let calls=0;
+  t.mock.method(globalThis,'fetch',async (url,options)=>{
+    calls++;
+    assert.equal(options.redirect,'manual');
+    return new Response(null,{status:302,headers:{Location:'https://example.invalid/'}});
+  });
+  await assert.rejects(tick({},now),/GitHub returned 302/);
+  assert.equal(calls,1);
+});
