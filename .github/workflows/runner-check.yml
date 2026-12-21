@@ -1,5 +1,7 @@
 name: Public runner check
 on:
+  schedule:
+    - cron: '5 10 * * *'
   push:
     branches: [main]
     paths: ['.github/workflows/runner-check.yml']
@@ -7,10 +9,17 @@ on:
 permissions: {}
 jobs:
   probe:
-    if: github.repository_id == '1505446220' && github.event.repository.visibility == 'public'
+    if: >-
+      github.repository_id == '1505446220' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'schedule' || vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       - name: Check one public Wise comparison without credentials
         run: |
           python3 - <<'PY'

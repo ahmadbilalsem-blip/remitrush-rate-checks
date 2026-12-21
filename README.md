@@ -4,7 +4,7 @@ This project tests fresh transfer-rate snapshots in an isolated runner. It check
 
 ## Checks
 
-* **Public runner check** makes one request to the documented Wise comparison API. It requires no credentials and only tests connectivity and response shape.
+* **Public runner check** makes one request to the documented Wise comparison API daily at 10:05 UTC and when the check itself changes on main. It requires no credentials and only tests connectivity and response shape.
 * **Validate rate snapshots** runs a comparison check at minute 35 of each hour. The daily check at 11:00 UTC combines direct quotes with comparison estimates. A successful run can include partial provider coverage. Review warnings for gaps.
 
 The workflows use standard GitHub-hosted Ubuntu runners. GitHub can delay scheduled runs and disables public schedules after 60 days of repository inactivity. Check the Actions tab for actual runs and their outcomes.
