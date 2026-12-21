@@ -1,0 +1,68 @@
+name: Monitor live rate updates
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+    - cron: '23 8 * * 1'
+  workflow_dispatch:
+    inputs:
+      recover:
+        description: Allow one recovery for a missed run or temporary setup failure
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: rate-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    if: >-
+      github.repository_id == '1505446220' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' &&
+      vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false'
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify live freshness, coverage and daily publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_EXPIRES_ON: ${{ vars.R2_EXPIRES_ON }}
+          RECOVER: ${{ github.event_name == 'schedule' || inputs.recover }}
+        run: |
+          if [[ "$RECOVER" == true ]]; then
+            node ops/monitor.mjs --recover
+          else
+            node ops/monitor.mjs
+          fi
+  report:
+    if: >-
+      always() && github.repository_id == '1505446220' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.schedule == '23 8 * * 1' &&
+      vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false'
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Record the weekly reliability report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node ops/report.mjs
+          git add STATUS.md
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Report scheduled rate check results for the past week' -- STATUS.md
+          git push origin HEAD:main

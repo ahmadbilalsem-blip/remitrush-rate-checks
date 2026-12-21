@@ -1,4 +1,8 @@
 name: Validate rate snapshots
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.scope || github.event.schedule == '0 11 * * *' && 'daily' || 'hourly' }}
+  ${{ (github.event_name == 'schedule' || (inputs.publish && !inputs.credentials_only && inputs.scope != 'sample')) && 'live' || 'test' }}
+  ${{ inputs.recovery && 'recovery' || 'normal' }}
 on:
   schedule:
     - cron: '35 * * * *'
@@ -14,10 +18,18 @@ on:
         type: boolean
         description: Publish a verified daily or hourly snapshot to the live calculator
         default: false
+      recovery:
+        type: boolean
+        description: Mark a single recovery attempt
+        default: false
+      credentials_only:
+        type: boolean
+        description: Check collector and storage read access only, without fetching or publishing rates
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: rate-snapshots
+  group: ${{ inputs.credentials_only && 'rate-credentials' || 'rate-snapshots' }}
   cancel-in-progress: false
 
 jobs:
@@ -27,13 +39,14 @@ jobs:
       github.repository == 'ahmadbilalsem-blip/remitrush-rate-checks' &&
       github.event.repository.visibility == 'public' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false')
+      ((github.event_name == 'workflow_dispatch' && !inputs.recovery) || vars.REMITNAV_PRIVATE_PRICES_ENABLED != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     defaults:
       run:
         shell: bash
     env:
+      CHECK_ONLY: ${{ inputs.credentials_only || false }}
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || github.event.schedule == '0 11 * * *' && 'daily' || 'hourly' }}
       AWS_EC2_METADATA_DISABLED: 'true'
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
@@ -41,24 +54,61 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Check optional app configuration
+        id: auth
+        env:
+          APP_READY: ${{ secrets.COLLECTOR_APP_CLIENT_ID != '' && secrets.COLLECTOR_APP_PRIVATE_KEY != '' }}
+          APP_PARTIAL: ${{ secrets.COLLECTOR_APP_CLIENT_ID != '' || secrets.COLLECTOR_APP_PRIVATE_KEY != '' }}
+        run: |
+          echo "ready=$APP_READY" >> "$GITHUB_OUTPUT"
+          if [[ "$APP_PARTIAL" == true && "$APP_READY" != true ]]; then
+            echo "::warning::Incomplete GitHub App setup. Using the existing read token."
+          fi
+      - name: Mint a short-lived repository read token
+        id: reader
+        if: steps.auth.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.COLLECTOR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COLLECTOR_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: remitrush
+          permission-contents: read
       - name: Load the reviewed input adapter
         env:
-          ACCESS: ${{ secrets.COLLECTOR_READ_TOKEN }}
+          APP_ACCESS: ${{ steps.reader.outputs.token }}
+          BACKUP: ${{ secrets.COLLECTOR_READ_TOKEN }}
+          APP_EXPECTED: ${{ steps.auth.outputs.ready }}
           REV: 5d8db43d22fb0ca1a5835e1ca1360200c305411b
         run: |
           umask 077
           SOURCE="${GITHUB_REPOSITORY%-rate-checks}"
-          [[ -n "$ACCESS" ]] || {
-            echo '::error::Set COLLECTOR_READ_TOKEN in Actions secrets for this repository.'
-            exit 1
-          }
           mkdir "$RUNNER_TEMP/source" "$RUNNER_TEMP/data"
-          curl --fail --silent --location --proto '=https' --proto-redir '=https' \
-            --max-time 90 -H "Authorization: Bearer $ACCESS" \
-            "https://api.github.com/repos/$SOURCE/tarball/$REV" -o "$RUNNER_TEMP/input.tgz" || {
-              echo '::error::Could not read the pinned revision.'
+          fetch_source() {
+            curl --fail --silent --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --max-time 90 -H "Authorization: Bearer $1" \
+              "https://api.github.com/repos/$SOURCE/tarball/$REV" -o "$RUNNER_TEMP/input.tgz"
+          }
+          if [[ -n "$APP_ACCESS" ]] && fetch_source "$APP_ACCESS"; then
+            echo "Read the pinned revision using a GitHub App installation token."
+          else
+            if [[ "$APP_EXPECTED" == true ]]; then
+              echo "::warning::App authentication failed. Check the reader installation and key."
+            fi
+            if [[ -z "$BACKUP" ]] || ! fetch_source "$BACKUP"; then
+              echo "::error::No working collector credential. Check app access or token expiry."
               exit 1
-            }
+            fi
+            echo "Read the pinned revision using the existing token."
+            expiry=$(curl -fsS --max-time 15 -D - -o /dev/null -H "Authorization: Bearer $BACKUP" \
+              "https://api.github.com/repos/$SOURCE" | awk -F': ' 'tolower($1)=="github-authentication-token-expiration" {print $2}' | tr -d '\r' || true)
+            if [[ -n "$expiry" ]] && end=$(date -u -d "$expiry" +%s 2>/dev/null); then
+              if (( end - $(date +%s) < 14 * 86400 )); then
+                echo "::warning::Collector token expires in under 14 days. Activate the GitHub App or rotate now."
+              fi
+            fi
+          fi
           tar xzf "$RUNNER_TEMP/input.tgz" -C "$RUNNER_TEMP/source" --strip-components=1 \
             --wildcards --no-wildcards-match-slash '*/collector' '*/config' '*/requirements.txt' \
             '*/docs/pricing-snapshot.schema.json' 2>/dev/null
@@ -68,24 +118,24 @@ jobs:
           cd "$RUNNER_TEMP/source"
           python -m pip install --no-cache-dir -r requirements.txt >/dev/null 2>&1
           python -m pip check >/dev/null 2>&1
-          if [[ "$MODE" != hourly ]]; then
+          if [[ "$MODE" != hourly && "$CHECK_ONLY" != true ]]; then
             python -m playwright install --with-deps --only-shell chromium >/dev/null 2>&1
           fi
       - name: Check live publishing configuration
         if: >-
-          env.MODE != 'sample' &&
-          (github.event_name == 'schedule' || inputs.publish)
+          inputs.credentials_only || (env.MODE != 'sample' &&
+          (github.event_name == 'schedule' || inputs.publish))
         env:
           CONFIGURED: ${{ secrets.R2_ENDPOINT_URL != '' && secrets.R2_BUCKET != '' && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
         id: config
         run: |
           echo "ready=$CONFIGURED" >> "$GITHUB_OUTPUT"
           if [[ "$CONFIGURED" != true ]]; then
-            echo "::warning::R2 configuration is incomplete. Production will not be updated."
-            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            echo "::error::R2 configuration is incomplete. Production will not be updated."
+            exit 1
           fi
       - name: Check scheduled direct quotes
-        if: env.MODE != 'hourly'
+        if: "!inputs.credentials_only && env.MODE != 'hourly'"
         id: direct
         continue-on-error: true
         run: |
@@ -95,6 +145,7 @@ jobs:
           python -m collector --data "$RUNNER_TEMP/data" --run-id "direct-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             collect --scheduled "${args[@]}" > "$RUNNER_TEMP/direct.json" 2>/dev/null
       - name: Check comparison estimates
+        if: ${{ !inputs.credentials_only }}
         id: comparison
         continue-on-error: true
         env:
@@ -106,6 +157,7 @@ jobs:
           python -m collector --data "$RUNNER_TEMP/data" --run-id "comparison-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             wise-comparison "${args[@]}" > "$RUNNER_TEMP/comparison.json" 2>/dev/null
       - name: Validate the private merge locally
+        if: ${{ !inputs.credentials_only }}
         env:
           DIRECT: ${{ steps.direct.outcome }}
           COMPARISON: ${{ steps.comparison.outcome }}
@@ -169,8 +221,8 @@ jobs:
       - name: Publish eligible rates and verify the production snapshot
         if: >-
           success() && steps.config.outputs.ready == 'true' &&
-          (env.MODE == 'daily' || env.MODE == 'hourly') &&
-          (github.event_name == 'schedule' || inputs.publish)
+          (inputs.credentials_only || ((env.MODE == 'daily' || env.MODE == 'hourly') &&
+          (github.event_name == 'schedule' || inputs.publish)))
         timeout-minutes: 12
         env:
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
@@ -200,12 +252,6 @@ jobs:
               daily = os.environ["MODE"] == "daily"
               prefix = "direct" if daily else "wise"
               run = f"{prefix}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-              stage = "selecting eligible observations"
-              journal = Journal(root, run)
-              estimates = public_estimates(root, catalog, datetime.now(timezone.utc))
-              if not estimates or (daily and not any(r["publication_eligible"] for r in journal.observations())):
-                  sys.exit("::error::No fresh eligible input for a required source. Retained the current snapshot.")
-
               stage = "verifying storage against the live calculator"
               storage = R2.configured()
               active, _ = storage.get(ACTIVE)
@@ -213,6 +259,16 @@ jobs:
                   sys.exit("::error::Expected an existing live rate manifest. No writes were made.")
               verify = verify_hosted("https://remitrush.com", routes[0])
               verify(json.loads(active)["snapshotId"])
+              if os.environ["CHECK_ONLY"] == "true":
+                  storage.inventory("system/")
+                  print("Verified read access to the live bucket. No writes requested.")
+                  sys.exit(0)
+              stage = "selecting eligible observations"
+              journal = Journal(root, run)
+              estimates = public_estimates(root, catalog, datetime.now(timezone.utc))
+              if not estimates or (daily and not any(r["publication_eligible"] for r in journal.observations())):
+                  sys.exit("::error::No fresh eligible input for a required source. Retained the current snapshot.")
+
               stage = "restoring unexpired rates and building the public snapshot"
               storage.restore_active(root, routes)
               manifest = build_snapshot(journal, catalog, wise_estimates=estimates)
@@ -223,6 +279,8 @@ jobs:
                   sys.exit("::error::Public coverage check failed. Retained the current snapshot.")
               stage = "publishing and verifying the live snapshot"
               storage.publish(root, manifest, verify=verify)
+              if covered < len(routes):
+                  print(f"::warning::Route gap after refresh: {len(routes)-covered} routes missing.")
               print(f"Verified live snapshot {run} with {covered} of {len(routes)} routes.")
           except Exception as error:
               sys.exit(f"::error::Failed while {stage} ({type(error).__name__}). Check the active snapshot before retrying.")
