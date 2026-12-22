@@ -80,7 +80,7 @@ jobs:
           APP_ACCESS: ${{ steps.reader.outputs.token }}
           BACKUP: ${{ secrets.COLLECTOR_READ_TOKEN }}
           APP_EXPECTED: ${{ steps.auth.outputs.ready }}
-          REV: d9f12a1bc793350077027df8aa45f939ef897ef2
+          REV: ca4412d44b56cd52d4b74f71dd1cbf2727e0ce10
         run: |
           umask 077
           SOURCE="${GITHUB_REPOSITORY%-rate-checks}"
