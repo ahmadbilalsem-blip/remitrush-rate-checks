@@ -80,7 +80,7 @@ jobs:
           APP_ACCESS: ${{ steps.reader.outputs.token }}
           BACKUP: ${{ secrets.COLLECTOR_READ_TOKEN }}
           APP_EXPECTED: ${{ steps.auth.outputs.ready }}
-          REV: 11ee79a81d5bea96f57cf5c17e215b185eadbe1c
+          REV: 210e4c300ec4a0c74797e6262c34d19be50921bc
         run: |
           umask 077
           SOURCE="${GITHUB_REPOSITORY%-rate-checks}"
@@ -206,7 +206,22 @@ jobs:
               if mode != "hourly":
                   if os.environ["DIRECT"] != "success":
                       sys.exit("::error::Direct collection failed.")
-                  coverage("Direct providers", json.loads((root/"direct.json").read_text()))
+                  direct = json.loads((root/"direct.json").read_text())
+                  coverage("Direct providers", direct)
+                  # Aggregate diagnostics only. Never expose route IDs, quotes or provider response text.
+                  events = [e for e in direct["events"] if e["provider"] == "paysend"]
+                  planned = next((p for p in json.loads(Path("config/providers.json").read_text())
+                                  if p["id"] == "paysend"), {})
+                  if mode == "daily" and planned.get("enabledForDaily"):
+                      expected_checks = len(planned.get("dailyCorridors", planned["supportedCorridors"]))
+                      attempted = sum(bool(e["attempts"]) for e in events)
+                      returned = sum(bool(e["complete"]) for e in events)
+                      print(f"Paysend checks attempted {attempted}/{expected_checks}, with results {returned}.")
+                      for reason in ("access_restricted", "authentication_required", "timeout",
+                                     "incomplete_quote", "unsupported_route", "budget_exhausted", "extraction_failed"):
+                          count = sum(e["status"] == reason for e in events)
+                          if count:
+                              print(f"Paysend {reason} count {count}.")
                   providers = json.loads(Path("config/providers.json").read_text())
                   expected = {p["id"] for p in providers if p.get("enabledForDaily") and
                               (mode != "sample" or "US-PK" in p.get("dailyCorridors", p.get("supportedCorridors", [])))}
