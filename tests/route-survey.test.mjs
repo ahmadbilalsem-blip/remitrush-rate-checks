@@ -22,3 +22,12 @@ test('storage credentials confined to presigning the private discovery object', 
   assert.match(file, /github\.ref == 'refs\/heads\/main'/);
   assert.match(file, /runs-on: ubuntu-24\.04/);
 });
+
+test('accelerated sweep is manual, serialized and cannot initialize an empty index', () => {
+  assert.match(file, /sweep:\s+type: boolean[^]*?default: false/);
+  assert.match(file, /max-parallel: 1/);
+  assert.match(file, /fromJSON\(inputs.sweep && .*\|\| '\[0\]'/);
+  assert.match(file, /REQUIRE_INDEX/);
+  assert.match(file, /rate-checks\.yml\/runs\?status=in_progress/);
+  assert.match(file, /--sweep/);
+});
