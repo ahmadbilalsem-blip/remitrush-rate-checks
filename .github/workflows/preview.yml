@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: '8 3,15 * * *'
   workflow_dispatch:
+    inputs:
+      promote_existing:
+        type: boolean
+        description: Revalidate and release the approved subset of the latest saved run
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -41,7 +46,7 @@ jobs:
       - name: Read pinned private source
         env:
           APP_ACCESS: ${{ steps.reader.outputs.token }}
-          REV: 2d630d06e89de4deca7c57e1124ec2eb8ba63f8e
+          REV: cb55fc67f6588e3f99927fb743cd8ccc9029e070
         run: |
           umask 077
           test -n "$APP_ACCESS"
@@ -59,6 +64,7 @@ jobs:
           python -m pip check >/dev/null 2>&1
           python -m playwright install --with-deps --only-shell chromium >/dev/null 2>&1
       - name: Collect candidate quotes in isolated journals
+        if: "!inputs.promote_existing"
         run: |
           umask 077
           cd "$RUNNER_TEMP/source"
@@ -72,4 +78,7 @@ jobs:
         run: |
           umask 077
           cd "$RUNNER_TEMP/source"
-          python -u -m collector.preview_routes validate "$RUNNER_TEMP/preview" 2>/dev/null
+          if [[ "${{ inputs.promote_existing }}" != true ]]; then
+            python -u -m collector.preview_routes validate "$RUNNER_TEMP/preview" 2>/dev/null
+          fi
+          python -u -m collector.extension 2>/dev/null
