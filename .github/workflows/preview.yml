@@ -46,7 +46,7 @@ jobs:
       - name: Read pinned private source
         env:
           APP_ACCESS: ${{ steps.reader.outputs.token }}
-          REV: 00338cbdb8faa576b3a15bbbcf6b135c6d59b10d
+          REV: 71df1931e3008164d95ace498c34c8e84d9f270c
         run: |
           umask 077
           test -n "$APP_ACCESS"
